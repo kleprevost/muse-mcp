@@ -200,6 +200,7 @@ class Gateway:
         self.stream = 1
         self._send_lock = threading.Lock()
         self._recv_lock = threading.Lock()
+        self._pending_chunks = {}
 
     # -- low-level framing -------------------------------------------------
     def _send_envelope(self, service_id, frame_bytes):
@@ -210,18 +211,57 @@ class Gateway:
         with self._send_lock:
             self.ws.send_bytes(bytes(self.noise.encrypt(fr.SerializeToString())))
 
+    MAX_PENDING_SETS = 32
+    MAX_PENDING_BYTES = 32 * 1024 * 1024
+    PENDING_TTL_S = 120.0
+
     def _read_frame(self):
-        # Serialized so two threads can never interleave ws.recv / Noise
-        # decrypt (which corrupts the transport state -> BAD_DECRYPT).
-        # Callers must still avoid *logical* races: only one thread should
-        # be consuming frames at a time, or responses get misrouted.
+        # Keep Noise decryption and chunk bookkeeping in receive order.
+        # Callers still need one logical frame consumer per connection.
         with self._recv_lock:
-            data, _flags = self.ws.recv()
-            pt = bytes(self.noise.decrypt(bytes(data)))
-        ntf = NoiseTransportFrame()
-        ntf.ParseFromString(pt)
+            while True:
+                data, _flags = self.ws.recv()
+                ntf = NoiseTransportFrame()
+                ntf.ParseFromString(bytes(self.noise.decrypt(bytes(data))))
+
+                now = time.monotonic()
+                pending = self._pending_chunks
+                for chunk_id, entry in list(pending.items()):
+                    if now - entry["started"] >= self.PENDING_TTL_S:
+                        del pending[chunk_id]
+
+                total = ntf.total_chunks or 1
+                if total == 1:
+                    payload = ntf.payload
+                    break
+                if not 0 <= ntf.chunk_index < total:
+                    continue
+
+                chunk_id = ntf.chunk_id
+                entry = pending.setdefault(chunk_id, {
+                    "started": now, "total": total, "parts": {}, "size": 0,
+                })
+                parts = entry["parts"]
+                if total != entry["total"] or ntf.chunk_index in parts:
+                    continue
+
+                parts[ntf.chunk_index] = ntf.payload
+                entry["size"] += len(ntf.payload)
+                if entry["size"] > self.MAX_PENDING_BYTES:
+                    del pending[chunk_id]
+                    continue
+
+                while (len(pending) > self.MAX_PENDING_SETS
+                       or sum(item["size"] for item in pending.values()) > self.MAX_PENDING_BYTES):
+                    del pending[next(iter(pending))]
+
+                if chunk_id in pending and len(parts) == total:
+                    del pending[chunk_id]
+                    payload = b"".join(parts[index] for index in range(total))
+                    break
+
         sr = ServiceResponse()
-        sr.ParseFromString(ntf.payload)
+        sr.ParseFromString(payload)
         sf = ServiceFrame()
         sf.ParseFromString(sr.payload)
         return sf
