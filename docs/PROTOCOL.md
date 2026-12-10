@@ -34,6 +34,10 @@ chat / feed / goals / ideas / sessions / ...
   exists in the client for other configurations.
 - **Framing:** `NoiseTransportFrame{chunk_id(i64), chunk_index, total_chunks,
   payload}` protobuf → Noise transport encrypt → one WS binary frame each.
+  Large responses can span several frames with the same chunk ID. The client
+  joins their payloads in chunk-index order before decoding the response.
+  Each connection retains up to 32 incomplete sets and 32 MiB of pending
+  payloads, evicting the oldest sets first. Sets expire after 120 seconds.
 - **Request:** `ServiceRequest{service, payload =
   ServiceFrame{stream_id, request =
   ApplicationRequest{verb, path, headers, body, end_body}}}`. Stream ids start
